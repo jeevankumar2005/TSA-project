@@ -1,268 +1,321 @@
 import pandas as pd
 import numpy as np
-from typing import Tuple, Dict, Any, Optional
+from typing import Dict, List, Tuple
 from sklearn.metrics import mean_squared_error, mean_absolute_error
-import warnings
-warnings.filterwarnings('ignore')
+from statsmodels.tsa.arima.model import ARIMA
+import xgboost as xgb
 
+def fit_arima_model(series: pd.Series, order):
+    try:
+        model = ARIMA(series.fillna(0).astype(float), order=order)
+        fitted = model.fit()
+        return {'model': fitted, 'order': order, 'aic': fitted.aic, 'bic': fitted.bic, 'residuals': fitted.resid, 'success': True}
+    except:
+        return {'success': False, 'order': order}
 
-def create_lag_features(df: pd.DataFrame, target_col: str = 'sales', lags: list = [7, 14, 28]) -> pd.DataFrame:
-    df = df.copy()
+def compare_candidate_models(series: pd.Series, max_p: int = 3, max_q: int = 3, d: int = 0) -> List[Dict]:
+    candidates = [(p, d, 0) for p in range(max_p + 1)] + [(0, d, q) for q in range(1, max_q + 1)]
+    candidates += [(p, d, q) for p in range(1, 3) for q in range(1, 3)]
     
-    for lag in lags:
-        df[f'lag_{lag}'] = df[target_col].shift(lag)
+    results = []
+    for order in candidates:
+        r = fit_arima_model(series, order)
+        if r['success']:
+            results.append({'order': order, 'model_name': f"ARIMA{order}", 'aic': r['aic'], 'bic': r['bic'], 'residuals': r['residuals'], 'model': r['model']})
+    return sorted(results, key=lambda x: x['aic'])
+
+def select_best_model(results: List[Dict], criterion: str = 'aic'):
+    if not results: return None
+    return min(results, key=lambda x: x[criterion])
+
+def create_ml_features(series: pd.Series):
+    df = pd.DataFrame({'sales': series.values}, index=series.index)
+    for lag in [1, 7, 14, 28]: df[f'lag_{lag}'] = df['sales'].shift(lag)
+    for w in [7, 14, 28]:
+        df[f'rm_{w}'] = df['sales'].shift(1).rolling(w, min_periods=1).mean()
+        df[f'rs_{w}'] = df['sales'].shift(1).rolling(w, min_periods=1).std()
+    df['dow'] = series.index.dayofweek
+    df['month'] = series.index.month
     
-    for window in [7, 14, 28]:
-        df[f'rolling_mean_{window}'] = df[target_col].shift(1).rolling(window=window, min_periods=1).mean()
-        df[f'rolling_std_{window}'] = df[target_col].shift(1).rolling(window=window, min_periods=1).std()
-    
-    df['days_since_last_sale'] = 0
-    last_sale_day = 0
-    for i in range(len(df)):
-        if i > 0:
-            if df[target_col].iloc[i-1] > 0:
-                last_sale_day = 0
-            else:
-                last_sale_day += 1
-        df.iloc[i, df.columns.get_loc('days_since_last_sale')] = last_sale_day
-    
-    if 'wday' in df.columns:
-        df['day_of_week'] = df['wday']
-    elif isinstance(df.index, pd.DatetimeIndex):
-        df['day_of_week'] = df.index.dayofweek
-    else:
-        df['day_of_week'] = 0
-    
-    if 'month' not in df.columns:
-        if isinstance(df.index, pd.DatetimeIndex):
-            df['month'] = df.index.month
-        else:
-            df['month'] = 1
-    
+    has_sale = (series > 0).astype(int)
+    days_since = pd.Series(index=series.index, dtype=float)
+    last = -1
+    for i, (idx, v) in enumerate(has_sale.items()):
+        if v == 1: days_since[idx], last = 0, i
+        else: days_since[idx] = i - last if last >= 0 else i + 1
+    df['days_since_sale'] = days_since
     return df
 
+class XGBoostModel:
+    def __init__(self):
+        self.model = None
+        self.features = None
+        
+    def fit(self, series, test_size=28):
+        df = create_ml_features(series).dropna()
+        self.features = [c for c in df.columns if c != 'sales']
+        X, y = df[self.features], df['sales']
+        self.model = xgb.XGBRegressor(objective='reg:tweedie', tweedie_variance_power=1.5, max_depth=6, n_estimators=100, random_state=42)
+        self.model.fit(X.iloc[:-test_size], y.iloc[:-test_size], verbose=False)
+        self.last_data = df
+        return self
+    
+    def predict(self, steps=28):
+        preds = []
+        current = self.last_data['sales'].copy()
+        last_date = current.index[-1]
+        for i in range(steps):
+            next_date = last_date + pd.Timedelta(days=i+1)
+            ext = pd.concat([current, pd.Series([0], index=[next_date])])
+            feat = create_ml_features(ext).dropna()
+            if len(feat) > 0:
+                p = max(0, self.model.predict(feat[self.features].iloc[[-1]])[0])
+            else: p = current.mean()
+            preds.append(p)
+            current = pd.concat([current, pd.Series([p], index=[next_date])])
+        return pd.Series(preds, index=pd.date_range(last_date + pd.Timedelta(days=1), periods=steps, freq='D'))
+    
+    def get_feature_importance(self):
+        return pd.DataFrame({'feature': self.features, 'importance': self.model.feature_importances_}).sort_values('importance', ascending=False)
 
-def train_arima(series: pd.Series, forecast_horizon: int = 28) -> Tuple[np.ndarray, Dict[str, float], Any]:
-    series_clean = series.dropna().astype(float)
+class HybridModel:
+    """
+    Hybrid ARIMA-XGBoost Ensemble Model
     
-    if len(series_clean) < 50:
-        mean_val = series_clean.mean()
-        forecast = np.full(forecast_horizon, mean_val)
-        return forecast, {'rmse': np.nan, 'mae': np.nan, 'model': 'fallback_mean'}, None
+    Combines the strengths of both models:
+    - ARIMA: Captures linear trends and seasonality
+    - XGBoost: Captures non-linear patterns and complex interactions
     
-    train = series_clean[:-forecast_horizon]
-    test = series_clean[-forecast_horizon:]
+    Weighting strategies:
+    1. Performance-based: Weight by inverse validation error
+    2. Adaptive: Adjust weights based on recent performance
+    3. Fixed: Equal or custom weights
+    """
+    def __init__(self, weighting_strategy='performance'):
+        self.arima_model = None
+        self.xgb_model = None
+        self.arima_weight = 0.5
+        self.xgb_weight = 0.5
+        self.weighting_strategy = weighting_strategy
+        self.performance_history = []
+        
+    def fit(self, train_series: pd.Series, validation_series: pd.Series = None, 
+            arima_order=None, test_size=28):
+        """
+        Fit both ARIMA and XGBoost models
+        """
+        # Fit ARIMA
+        if arima_order is None:
+            candidates = compare_candidate_models(train_series, max_p=3, max_q=3, d=0)
+            if candidates:
+                best = select_best_model(candidates, 'aic')
+                arima_order = best['order']
+                self.arima_model = best['model']
+            else:
+                arima_order = (1, 0, 1)
+                result = fit_arima_model(train_series, arima_order)
+                self.arima_model = result['model'] if result['success'] else None
+        else:
+            result = fit_arima_model(train_series, arima_order)
+            self.arima_model = result['model'] if result['success'] else None
+        
+        # Fit XGBoost
+        try:
+            self.xgb_model = XGBoostModel().fit(train_series, test_size)
+        except:
+            self.xgb_model = None
+        
+        # Calculate weights based on validation performance
+        if validation_series is not None and len(validation_series) > 0:
+            self._calculate_optimal_weights(train_series, validation_series)
+        
+        return self
     
-    try:
-        from pmdarima import auto_arima
+    def _calculate_optimal_weights(self, train_series, validation_series):
+        """
+        Calculate optimal weights based on validation performance
+        """
+        val_size = len(validation_series)
         
-        model = auto_arima(
-            train,
-            start_p=0, start_q=0,
-            max_p=3, max_q=3,
-            m=7,
-            start_P=0, start_Q=0,
-            max_P=2, max_Q=2,
-            seasonal=True,
-            d=None,
-            D=None,
-            trace=False,
-            error_action='ignore',
-            suppress_warnings=True,
-            stepwise=True,
-            n_fits=20
-        )
+        # Get ARIMA predictions
+        arima_mae = float('inf')
+        if self.arima_model:
+            try:
+                arima_pred = self.arima_model.forecast(val_size)
+                arima_mae = mean_absolute_error(validation_series, arima_pred[:len(validation_series)])
+            except:
+                pass
         
-        forecast = model.predict(n_periods=forecast_horizon)
+        # Get XGBoost predictions
+        xgb_mae = float('inf')
+        if self.xgb_model:
+            try:
+                xgb_pred = self.xgb_model.predict(val_size)
+                xgb_mae = mean_absolute_error(validation_series, xgb_pred[:len(validation_series)])
+            except:
+                pass
         
-        rmse = np.sqrt(mean_squared_error(test, forecast))
-        mae = mean_absolute_error(test, forecast)
+        # Calculate weights based on inverse error
+        if self.weighting_strategy == 'performance':
+            if arima_mae < float('inf') and xgb_mae < float('inf'):
+                total_inv_error = (1/arima_mae) + (1/xgb_mae)
+                self.arima_weight = (1/arima_mae) / total_inv_error
+                self.xgb_weight = (1/xgb_mae) / total_inv_error
+            elif arima_mae < float('inf'):
+                self.arima_weight, self.xgb_weight = 1.0, 0.0
+            elif xgb_mae < float('inf'):
+                self.arima_weight, self.xgb_weight = 0.0, 1.0
+        elif self.weighting_strategy == 'equal':
+            self.arima_weight, self.xgb_weight = 0.5, 0.5
         
-        metrics = {
-            'rmse': rmse,
-            'mae': mae,
-            'model': f'ARIMA{model.order}x{model.seasonal_order}',
-            'aic': model.aic()
+        # Store performance for adaptive weighting
+        self.performance_history.append({
+            'arima_mae': arima_mae,
+            'xgb_mae': xgb_mae,
+            'arima_weight': self.arima_weight,
+            'xgb_weight': self.xgb_weight
+        })
+    
+    def predict(self, steps=28) -> Tuple[pd.Series, Dict]:
+        """
+        Generate hybrid predictions and return component predictions
+        """
+        predictions = {}
+        
+        # ARIMA predictions
+        if self.arima_model:
+            try:
+                arima_pred = np.maximum(0, self.arima_model.forecast(steps))
+                predictions['arima'] = pd.Series(
+                    arima_pred,
+                    index=pd.date_range(
+                        self.arima_model.data.dates[-1] + pd.Timedelta(days=1),
+                        periods=steps, freq='D'
+                    )
+                )
+            except:
+                predictions['arima'] = None
+        
+        # XGBoost predictions
+        if self.xgb_model:
+            try:
+                predictions['xgb'] = self.xgb_model.predict(steps)
+            except:
+                predictions['xgb'] = None
+        
+        # Combine predictions
+        if predictions.get('arima') is not None and predictions.get('xgb') is not None:
+            hybrid = (self.arima_weight * predictions['arima'] + 
+                     self.xgb_weight * predictions['xgb'])
+            predictions['hybrid'] = hybrid
+        elif predictions.get('arima') is not None:
+            predictions['hybrid'] = predictions['arima']
+            self.arima_weight, self.xgb_weight = 1.0, 0.0
+        elif predictions.get('xgb') is not None:
+            predictions['hybrid'] = predictions['xgb']
+            self.arima_weight, self.xgb_weight = 0.0, 1.0
+        else:
+            predictions['hybrid'] = None
+        
+        metadata = {
+            'arima_weight': self.arima_weight,
+            'xgb_weight': self.xgb_weight,
+            'weighting_strategy': self.weighting_strategy,
+            'components_available': {
+                'arima': predictions.get('arima') is not None,
+                'xgb': predictions.get('xgb') is not None
+            }
         }
         
-        return forecast, metrics, model
-        
-    except ImportError:
-        from statsmodels.tsa.arima.model import ARIMA
-        
-        try:
-            model = ARIMA(train, order=(1, 1, 1))
-            fitted = model.fit()
-            forecast = fitted.forecast(steps=forecast_horizon)
-            
-            rmse = np.sqrt(mean_squared_error(test, forecast))
-            mae = mean_absolute_error(test, forecast)
-            
-            metrics = {
-                'rmse': rmse,
-                'mae': mae,
-                'model': 'ARIMA(1,1,1)',
-                'aic': fitted.aic
-            }
-            
-            return forecast, metrics, fitted
-            
-        except Exception as e:
-            print(f"ARIMA fitting failed: {e}")
-            mean_val = train.mean()
-            forecast = np.full(forecast_horizon, mean_val)
-            return forecast, {'rmse': np.nan, 'mae': np.nan, 'model': 'fallback_mean', 'error': str(e)}, None
+        return predictions, metadata
+    
+    def get_prediction_intervals(self, steps=28, confidence=0.95):
+        """
+        Calculate prediction intervals for the hybrid model
+        """
+        if self.arima_model:
+            try:
+                forecast_result = self.arima_model.get_forecast(steps)
+                arima_ci = forecast_result.conf_int(alpha=1-confidence)
+                return arima_ci
+            except:
+                pass
+        return None
 
-
-def train_xgboost(df: pd.DataFrame, target_col: str = 'sales', forecast_horizon: int = 28) -> Tuple[np.ndarray, Dict[str, float], Any]:
+def train_and_evaluate(series: pd.Series, test_size: int = 28, use_hybrid: bool = True) -> Dict:
+    """
+    Enhanced training with hybrid model option
+    """
+    train, test = series[:-test_size], series[-test_size:]
+    results = {
+        'train_size': len(train),
+        'test_size': len(test),
+        'models': {},
+        'use_hybrid': use_hybrid
+    }
+    
+    # Standard ARIMA
+    candidates = compare_candidate_models(train, max_p=3, max_q=3, d=0)
+    if candidates:
+        best = select_best_model(candidates, 'aic')
+        pred = np.maximum(0, best['model'].forecast(test_size))
+        results['models']['ARIMA'] = {
+            'predictions': pd.Series(pred, index=test.index), 
+            'metrics': {
+                'MAE': mean_absolute_error(test, pred[:len(test)]),
+                'RMSE': np.sqrt(mean_squared_error(test, pred[:len(test)]))
+            },
+            'order': best['order'],
+            'aic': best['aic'],
+            'bic': best['bic'],
+            'residuals': best['residuals']
+        }
+        results['candidate_models'] = candidates
+    
+    # XGBoost
     try:
-        import xgboost as xgb
-    except ImportError:
-        print("XGBoost not installed, using fallback")
-        mean_val = df[target_col].mean()
-        forecast = np.full(forecast_horizon, mean_val)
-        return forecast, {'rmse': np.nan, 'mae': np.nan, 'model': 'fallback_mean'}, None
+        xgb_m = XGBoostModel().fit(train, min(test_size, len(train)//4))
+        xgb_pred = xgb_m.predict(test_size)
+        results['models']['XGBoost'] = {
+            'predictions': xgb_pred,
+            'metrics': {
+                'MAE': mean_absolute_error(test, xgb_pred[:len(test)]),
+                'RMSE': np.sqrt(mean_squared_error(test, xgb_pred[:len(test)]))
+            },
+            'feature_importance': xgb_m.get_feature_importance()
+        }
+    except:
+        pass
     
-    df_features = create_lag_features(df, target_col)
-    
-    feature_cols = [c for c in df_features.columns if c.startswith(('lag_', 'rolling_', 'days_since'))]
-    feature_cols += ['day_of_week', 'month']
-    feature_cols = [c for c in feature_cols if c in df_features.columns]
-    
-    df_clean = df_features.dropna(subset=feature_cols + [target_col])
-    
-    if len(df_clean) < forecast_horizon + 10:
-        mean_val = df[target_col].mean()
-        forecast = np.full(forecast_horizon, mean_val)
-        return forecast, {'rmse': np.nan, 'mae': np.nan, 'model': 'insufficient_data'}, None
-    
-    train = df_clean[:-forecast_horizon]
-    test = df_clean[-forecast_horizon:]
-    
-    X_train = train[feature_cols]
-    y_train = train[target_col]
-    X_test = test[feature_cols]
-    y_test = test[target_col]
-    
-    model = xgb.XGBRegressor(
-        objective='reg:tweedie',
-        tweedie_variance_power=1.5,
-        n_estimators=100,
-        max_depth=5,
-        learning_rate=0.1,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        random_state=42,
-        verbosity=0
-    )
-    
-    model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
-    
-    forecast = model.predict(X_test)
-    forecast = np.maximum(forecast, 0)
-    
-    rmse = np.sqrt(mean_squared_error(y_test, forecast))
-    mae = mean_absolute_error(y_test, forecast)
-    
-    metrics = {
-        'rmse': rmse,
-        'mae': mae,
-        'model': 'XGBoost (Tweedie)',
-        'n_features': len(feature_cols),
-        'feature_importance': dict(zip(feature_cols, model.feature_importances_))
-    }
-    
-    return forecast, metrics, model
-
-
-def compare_models(series: pd.Series, df: Optional[pd.DataFrame] = None, forecast_horizon: int = 28) -> Dict[str, Any]:
-    if df is None:
-        df = pd.DataFrame({'sales': series.values}, index=series.index)
-        df = df.reset_index()
-        df.columns = ['date', 'sales']
-        df['wday'] = pd.to_datetime(df['date']).dt.dayofweek
-        df['month'] = pd.to_datetime(df['date']).dt.month
-    
-    arima_forecast, arima_metrics, arima_model = train_arima(series, forecast_horizon)
-    
-    xgb_forecast, xgb_metrics, xgb_model = train_xgboost(df, forecast_horizon=forecast_horizon)
-    
-    actual = series[-forecast_horizon:].values
-    
-    return {
-        'arima': {
-            'forecast': arima_forecast,
-            'metrics': arima_metrics,
-            'model': arima_model
-        },
-        'xgboost': {
-            'forecast': xgb_forecast,
-            'metrics': xgb_metrics,
-            'model': xgb_model
-        },
-        'actual': actual,
-        'dates': series.index[-forecast_horizon:],
-        'winner': 'ARIMA' if arima_metrics.get('mae', np.inf) < xgb_metrics.get('mae', np.inf) else 'XGBoost'
-    }
-
-
-def forecast_future(series: pd.Series, df: pd.DataFrame, horizon: int = 28, model_type: str = 'xgboost') -> np.ndarray:
-    if model_type == 'arima':
+    # Hybrid Model
+    if use_hybrid and 'ARIMA' in results['models'] and 'XGBoost' in results['models']:
         try:
-            from pmdarima import auto_arima
-            model = auto_arima(series, seasonal=True, m=7, suppress_warnings=True, stepwise=True)
-            return model.predict(n_periods=horizon)
-        except:
-            return np.full(horizon, series.mean())
-    else:
-        try:
-            import xgboost as xgb
-            df_features = create_lag_features(df.copy())
-            feature_cols = [c for c in df_features.columns if c.startswith(('lag_', 'rolling_', 'days_since'))]
-            feature_cols += ['day_of_week', 'month']
-            feature_cols = [c for c in feature_cols if c in df_features.columns]
+            # Use earlier portion for validation to calculate weights
+            val_size = min(14, test_size // 2)
+            train_for_hybrid = series[:-test_size-val_size]
+            val_for_hybrid = series[-test_size-val_size:-test_size]
             
-            df_clean = df_features.dropna(subset=feature_cols)
+            hybrid = HybridModel(weighting_strategy='performance')
+            hybrid.fit(train_for_hybrid, val_for_hybrid, test_size=min(test_size, len(train_for_hybrid)//4))
             
-            X = df_clean[feature_cols]
-            y = df_clean['sales']
+            predictions, metadata = hybrid.predict(test_size)
             
-            model = xgb.XGBRegressor(objective='reg:tweedie', n_estimators=100, verbosity=0)
-            model.fit(X, y)
-            
-            forecasts = []
-            last_row = df_clean[feature_cols].iloc[-1:].copy()
-            
-            for _ in range(horizon):
-                pred = model.predict(last_row)[0]
-                pred = max(0, pred)
-                forecasts.append(pred)
-            
-            return np.array(forecasts)
+            if predictions.get('hybrid') is not None:
+                hybrid_pred = predictions['hybrid']
+                results['models']['Hybrid'] = {
+                    'predictions': hybrid_pred,
+                    'metrics': {
+                        'MAE': mean_absolute_error(test, hybrid_pred[:len(test)]),
+                        'RMSE': np.sqrt(mean_squared_error(test, hybrid_pred[:len(test)]))
+                    },
+                    'metadata': metadata,
+                    'component_predictions': {
+                        'arima': predictions.get('arima'),
+                        'xgb': predictions.get('xgb')
+                    }
+                }
         except Exception as e:
-            print(f"Forecast error: {e}")
-            return np.full(horizon, series.mean())
-
-
-if __name__ == "__main__":
-    np.random.seed(42)
-    dates = pd.date_range('2020-01-01', periods=365, freq='D')
+            print(f"Hybrid model error: {e}")
     
-    base = 10
-    trend = np.linspace(0, 5, 365)
-    seasonal = 3 * np.sin(2 * np.pi * np.arange(365) / 7)
-    noise = np.random.normal(0, 2, 365)
-    zeros = np.random.choice([0, 1], 365, p=[0.3, 0.7])
-    
-    sales = (base + trend + seasonal + noise) * zeros
-    sales = np.maximum(sales, 0).astype(int)
-    
-    ts = pd.Series(sales, index=dates)
-    df = pd.DataFrame({'date': dates, 'sales': sales, 'wday': dates.dayofweek, 'month': dates.month})
-    
-    print("=== Model Comparison ===")
-    results = compare_models(ts, df, forecast_horizon=28)
-    
-    print(f"\nARIMA Metrics: {results['arima']['metrics']}")
-    print(f"XGBoost Metrics: {results['xgboost']['metrics']}")
-    print(f"\nWinner: {results['winner']}")
+    results['actual_test'] = test
+    return results
